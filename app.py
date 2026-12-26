@@ -74,7 +74,7 @@ def get_secret_or_env(name: str) -> str:
     return os.getenv(name, "").strip()
 
 
-def apply_theme(theme_name: str):
+def apply_theme(theme_name: str) -> None:
     t = THEMES[theme_name]
     st.markdown(
         f"""
@@ -304,7 +304,7 @@ def build_messages(base_messages, prompt: str, img: Image.Image | None, include_
     return msgs
 
 
-def render_assistant_message(m: dict):
+def render_assistant_message(m: dict) -> None:
     thinking = (m.get("thinking") or "").strip()
     if thinking:
         with st.expander("Размышления", expanded=False):
@@ -371,3 +371,209 @@ with st.sidebar:
         sharp = st.slider("Резкость", 0.5, 2.0, 1.0, 0.1)
         gray = st.checkbox("Ч/Б")
         blur = st.checkbox("Лёгкое размытие")
+        active_img = edit_photo_pillow(base_img, bright, contr, sharp, rot, gray, blur)
+        st.session_state.edited_photo = active_img
+        st.image(active_img, caption="Текущее фото", use_container_width=True)
+    else:
+        st.session_state.edited_photo = None
+
+api_key = get_secret_or_env("OPENROUTER_API_KEY")
+if not api_key:
+    st.error("Добавь OPENROUTER_API_KEY в Secrets на Streamlit Cloud.")
+    st.stop()
+
+client = OpenAI(
+    api_key=api_key,
+    base_url="https://openrouter.ai/api/v1",
+    default_headers={"HTTP-Referer": "https://streamlit.app", "X-Title": "ZenAi"},
+)
+
+st.header(st.session_state.active_chat)
+
+q1, q2, q3, q4 = st.columns(4)
+preset_prompt = None
+if q1.button("Кто твой создатель?"):
+    preset_prompt = "Кто твой создатель?"
+if q2.button("Сделай краткую выжимку"):
+    preset_prompt = "Сделай краткую выжимку последних сообщений."
+if q3.button("Найди свежие новости"):
+    preset_prompt = "Найди свежие новости технологий."
+if q4.button("Проверь логику"):
+    preset_prompt = "Дай короткую задачу на логику и проверь ответ."
+
+messages = st.session_state.chats[st.session_state.active_chat]
+for m in messages:
+    with st.chat_message(m["role"]):
+        render_assistant_message(m)
+
+prompt = st.chat_input("Напиши сообщение или /img описание...") or preset_prompt
+if prompt:
+    messages.append({"role": "user", "content": prompt, "images": [], "thinking": ""})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    if CREATOR_RE.search(prompt):
+        reply = f"Мой создатель — {CREATOR_NAME}."
+        messages.append({"role": "assistant", "content": reply, "images": [], "thinking": ""})
+        with st.chat_message("assistant"):
+            st.markdown(reply)
+        st.stop()
+
+    is_slash_img = bool(GEN_PREFIX_RE.match(prompt.strip()))
+    clean_img_prompt = GEN_PREFIX_RE.sub("", prompt.strip())
+
+    want_create_img = media_mode == "Создать фото" or (is_slash_img and st.session_state.edited_photo is None)
+    want_edit_img = media_mode == "Изменить текущее фото" or (is_slash_img and st.session_state.edited_photo is not None)
+
+    if want_create_img or want_edit_img:
+        src_img = st.session_state.edited_photo if want_edit_img else None
+        with st.chat_message("assistant"):
+            with st.spinner("Генерирую / меняю фото..."):
+                imgs, status_txt, used_src = generate_or_edit_image(
+                    client=client,
+                    prompt=clean_img_prompt or prompt,
+                    base_img=src_img,
+                    preferred_model=img_model,
+                    backend=img_backend,
+                )
+            img_bytes_list = []
+            for idx, im in enumerate(imgs):
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                data = buf.getvalue()
+                img_bytes_list.append(data)
+                st.session_state.edited_photo = im
+                st.image(data, caption=f"{used_src}", use_container_width=True)
+                st.download_button(
+                    f"Скачать PNG #{idx + 1}",
+                    data=data,
+                    file_name=f"zenai_{idx + 1}.png",
+                    mime="image/png",
+                    key=f"dl_{len(messages)}_{idx}",
+                )
+            reply_text = (f"Готово ({used_src})." + status_txt) if imgs else status_txt
+            if not imgs:
+                st.warning(reply_text)
+            elif status_txt.strip():
+                st.caption(status_txt.strip())
+        messages.append({"role": "assistant", "content": reply_text, "images": img_bytes_list, "thinking": ""})
+        st.stop()
+
+    depth_rule = {
+        "Коротко": "Отвечай кратко, 2-4 предложения.",
+        "Средне": "Давай структурированный ответ со списками и примерами.",
+        "Подробно (как ассистент)": (
+            "Отвечай глубоко, развёрнуто и структурированно — как сильный AI-ассистент. "
+            "Разбирай суть вопроса, приводи конкретные шаги, нюансы, альтернативы и риски, "
+            "используй заголовки и списки там, где это помогает читать."
+        ),
+    }[detail_level]
+
+    thinking_rule = (
+        "Перед финальным ответом вложи краткий ход рассуждений в теги <think>...</think> "
+        "(что понял из вопроса, какие варианты сравнил, на чём остановился), затем напиши сам ответ."
+        if show_thinking
+        else "Не выводи теги <think>, пиши сразу финальный ответ."
+    )
+
+    system_prompt = (
+        f"Ты ZenAi — умный и дружелюбный ИИ-ассистент. Твой создатель — {CREATOR_NAME}. "
+        f"{depth_rule} {thinking_rule}"
+    )
+
+    search_context = web_search(prompt) if use_search else ""
+    base_api_messages = [{"role": "system", "content": system_prompt}]
+    if search_context:
+        base_api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
+    for m in messages[:-1][-8:]:
+        base_api_messages.append({"role": m["role"], "content": m["content"]})
+
+    img_for_api = st.session_state.edited_photo
+    fallback_models = [model] + [m for m in MODELS if m != model]
+    full_text, full_thinking, last_err = "", "", None
+    vision_unsupported = False
+
+    with st.chat_message("assistant"):
+        think_box = st.expander("Размышления", expanded=show_thinking) if show_thinking else None
+        think_placeholder = think_box.empty() if think_box else None
+        answer_placeholder = st.empty()
+
+        for m_name in fallback_models:
+            try_vision = img_for_api is not None and not vision_unsupported
+            api_messages = build_messages(base_api_messages, prompt, img_for_api, try_vision)
+            try:
+                stream = client.chat.completions.create(
+                    model=m_name,
+                    messages=api_messages,
+                    temperature=temperature,
+                    max_tokens=2200,
+                    stream=True,
+                )
+                reasoning_chunks, content_chunks = [], []
+                for chunk in stream:
+                    choice = chunk.choices[0] if chunk.choices else None
+                    delta = getattr(choice, "delta", None)
+                    r_part, c_part = extract_delta_parts(delta)
+                    if r_part:
+                        reasoning_chunks.append(r_part)
+                    if c_part:
+                        content_chunks.append(c_part)
+
+                    raw_combined = "".join(content_chunks)
+                    parsed_think, parsed_ans = split_thinking_and_answer(raw_combined)
+                    merged_think = ("\n\n".join(reasoning_chunks) + "\n\n" + parsed_think).strip()
+                    if think_placeholder and merged_think:
+                        think_placeholder.markdown(merged_think + "▌")
+                    if parsed_ans:
+                        answer_placeholder.markdown(parsed_ans + "▌")
+
+                raw_final = "".join(content_chunks).strip()
+                parsed_think, full_text = split_thinking_and_answer(raw_final)
+                full_thinking = ("\n\n".join(reasoning_chunks) + "\n\n" + parsed_think).strip()
+
+                if not full_text:
+                    resp = client.chat.completions.create(
+                        model=m_name,
+                        messages=api_messages,
+                        temperature=temperature,
+                        max_tokens=2200,
+                        stream=False,
+                    )
+                    msg = resp.choices[0].message if resp.choices else None
+                    raw_final = (getattr(msg, "content", None) or "").strip()
+                    parsed_think, full_text = split_thinking_and_answer(raw_final)
+                    r_msg = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
+                    full_thinking = (str(r_msg).strip() + "\n\n" + parsed_think).strip()
+
+                if full_text:
+                    if img_for_api is not None and not try_vision:
+                        full_text = "*(Фото не принято моделями, ответ по тексту.)*\n\n" + full_text
+                    if show_thinking and not full_thinking:
+                        full_thinking = (
+                            f"Модель `{m_name}` не прислала скрытый chain-of-thought, "
+                            f"поэтому разбор сведён к задаче: «{prompt[:120]}» с учётом выбранной глубины ({detail_level})."
+                        )
+                    if think_placeholder and full_thinking:
+                        think_placeholder.markdown(full_thinking)
+                    answer_placeholder.markdown(full_text)
+                    break
+            except Exception as e:
+                last_err = e
+                err_str = str(e).lower()
+                if img_for_api is not None and (
+                    "image" in err_str or "vision" in err_str or "400" in err_str or "404" in err_str
+                ):
+                    vision_unsupported = True
+
+        if not full_text:
+            full_text = f"Ошибка OpenRouter: {last_err}" if last_err else "Пустой ответ от моделей."
+            answer_placeholder.warning(full_text)
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": full_text,
+                "images": [],
+                "thinking": full_thinking if show_thinking else "",
+            }
+        )
