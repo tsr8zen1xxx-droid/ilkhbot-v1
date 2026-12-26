@@ -1,245 +1,294 @@
 import os
+import io
 import re
-import uuid
+import base64
 import streamlit as st
 from openai import OpenAI
+from PIL import Image, ImageEnhance, ImageFilter
 
 try:
     from ddgs import DDGS
-except ImportError:
+except Exception:
     DDGS = None
 
+st.set_page_config(page_title="ZenAi", page_icon="⚡", layout="wide")
+
 CREATOR_NAME = "Кенжибай Ильхан"
-CREATOR_REPLY = f"Мой создатель — {CREATOR_NAME}."
-
-THEMES = {
-    "Тёмный": {
-        "bg": "#0e1117",
-        "panel": "#161b22",
-        "text": "#e6edf3",
-        "accent": "#58a6ff",
-        "border": "#30363d",
-    },
-    "Светлый": {
-        "bg": "#f6f8fa",
-        "panel": "#ffffff",
-        "text": "#1f2328",
-        "accent": "#0969da",
-        "border": "#d0d7de",
-    },
-    "Графит": {
-        "bg": "#18181b",
-        "panel": "#27272a",
-        "text": "#f4f4f5",
-        "accent": "#a1a1aa",
-        "border": "#3f3f46",
-    },
-}
-
-QUICK_PROMPTS = [
-    "Кто твой создатель?",
-    "Сделай краткую выжимку темы",
-    "Найди свежие новости по теме",
-    "Проверь логику в задаче",
-]
-
-CREATOR_PATTERN = re.compile(
+CREATOR_RE = re.compile(
     r"(кто\s+(твой|ваш)\s+(создатель|автор|разработчик)|кто\s+тебя\s+(создал|сделал|написал))",
     re.IGNORECASE,
 )
 
+THEMES = {
+    "Светлый": {
+        "bg": "#f3f4f6",
+        "sidebar": "#e5e7eb",
+        "card": "#e5e7eb",
+        "border": "#cbd5e1",
+        "text": "#1f2937",
+        "muted": "#4b5563",
+        "user_bg": "#dbeafe",
+        "assistant_bg": "#e5e7eb",
+        "input_bg": "#ffffff",
+        "accent": "#2563eb",
+    },
+    "Космос": {
+        "bg": "#0b132b",
+        "sidebar": "#1d2d6b",
+        "card": "#3b2f8c",
+        "border": "#6366f1",
+        "text": "#ffffff",
+        "muted": "#e0e7ff",
+        "user_bg": "#4338ca",
+        "assistant_bg": "#312e81",
+        "input_bg": "#1e1b4b",
+        "accent": "#818cf8",
+    },
+    "Красный": {
+        "bg": "#fff5f5",
+        "sidebar": "#ffe4e6",
+        "card": "#fecdd3",
+        "border": "#fda4af",
+        "text": "#9d174d",
+        "muted": "#be185d",
+        "user_bg": "#fbcfe8",
+        "assistant_bg": "#ffe4e6",
+        "input_bg": "#ffffff",
+        "accent": "#db2777",
+    },
+}
 
-def apply_theme(theme_name: str) -> None:
+MODELS = [
+    "openrouter/free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemma-3-27b-it:free",
+    "qwen/qwen-2.5-vl-7b-instruct:free",
+]
+
+
+def get_openrouter_key() -> str:
+    if "OPENROUTER_API_KEY" in st.secrets:
+        return str(st.secrets["OPENROUTER_API_KEY"]).strip()
+    return os.getenv("OPENROUTER_API_KEY", "").strip()
+
+
+def apply_theme(theme_name: str):
     t = THEMES[theme_name]
     st.markdown(
         f"""
         <style>
-            .stApp {{
-                background-color: {t["bg"]};
-                color: {t["text"]};
-            }}
-            [data-testid="stSidebar"] {{
-                background-color: {t["panel"]};
-                border-right: 1px solid {t["border"]};
-            }}
-            .stButton > button {{
-                border-color: {t["border"]};
-            }}
-            .stButton > button:hover {{
-                border-color: {t["accent"]};
-                color: {t["accent"]};
-            }}
+        .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {{
+            background-color: {t["bg"]} !important;
+            color: {t["text"]} !important;
+        }}
+        [data-testid="stSidebar"], [data-testid="stSidebar"] > div {{
+            background-color: {t["sidebar"]} !important;
+            color: {t["text"]} !important;
+        }}
+        .stMarkdown, .stText, p, span, label, h1, h2, h3, div {{
+            color: {t["text"]};
+        }}
+        [data-testid="stChatMessage"] {{
+            background-color: {t["assistant_bg"]} !important;
+            border: 1px solid {t["border"]} !important;
+            border-radius: 12px !important;
+        }}
+        [data-testid="stChatInput"], [data-testid="stChatInput"] textarea {{
+            background-color: {t["input_bg"]} !important;
+            color: {t["text"]} !important;
+            border-color: {t["border"]} !important;
+        }}
+        [data-baseweb="select"] > div, [data-testid="stFileUploader"] section {{
+            background-color: {t["card"]} !important;
+            color: {t["text"]} !important;
+            border-color: {t["border"]} !important;
+        }}
+        .stButton > button {{
+            background-color: {t["card"]} !important;
+            color: {t["text"]} !important;
+            border: 1px solid {t["border"]} !important;
+        }}
+        .stButton > button:hover {{
+            border-color: {t["accent"]} !important;
+        }}
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-def web_search(query: str, max_results: int = 5) -> list[dict]:
+def web_search(query: str, max_results: int = 4) -> str:
     if DDGS is None:
-        return []
-    results = []
+        return ""
     try:
+        items = []
         with DDGS() as ddgs:
-            for item in ddgs.text(query, max_results=max_results):
-                results.append(
-                    {
-                        "title": item.get("title", ""),
-                        "href": item.get("href", ""),
-                        "body": item.get("body", ""),
-                    }
-                )
+            for r in ddgs.text(query, max_results=max_results):
+                title = r.get("title", "")
+                body = r.get("body", "")
+                href = r.get("href", "")
+                items.append(f"- {title}: {body} ({href})")
+        return "\n".join(items)
     except Exception:
-        return []
-    return results
+        return ""
 
 
-def new_chat(title: str | None = None) -> str:
-    chat_id = str(uuid.uuid4())[:8]
-    index = len(st.session_state.chats) + 1
-    st.session_state.chats[chat_id] = {
-        "title": title or f"Чат {index}",
-        "messages": [],
-    }
-    st.session_state.active_chat_id = chat_id
-    return chat_id
+def image_to_data_url(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64}"
 
 
-st.set_page_config(page_title="ZenAi v2", page_icon="⚡", layout="wide")
+def edit_photo(img: Image.Image, brightness: float, contrast: float, sharpness: float, rotate_deg: int, grayscale: bool, blur: bool) -> Image.Image:
+    out = img.convert("RGB")
+    if rotate_deg:
+        out = out.rotate(-rotate_deg, expand=True)
+    if grayscale:
+        out = out.convert("L").convert("RGB")
+    if brightness != 1.0:
+        out = ImageEnhance.Brightness(out).enhance(brightness)
+    if contrast != 1.0:
+        out = ImageEnhance.Contrast(out).enhance(contrast)
+    if sharpness != 1.0:
+        out = ImageEnhance.Sharpness(out).enhance(sharpness)
+    if blur:
+        out = out.filter(ImageFilter.GaussianBlur(radius=1.5))
+    return out
 
+
+# Инициализация состояния
 if "chats" not in st.session_state:
-    st.session_state.chats = {}
-    new_chat("Чат 1")
-
-if "active_chat_id" not in st.session_state or st.session_state.active_chat_id not in st.session_state.chats:
-    st.session_state.active_chat_id = next(iter(st.session_state.chats))
-
-if "pending_prompt" not in st.session_state:
-    st.session_state.pending_prompt = None
+    st.session_state.chats = {"Чат 1": []}
+if "active_chat" not in st.session_state:
+    st.session_state.active_chat = "Чат 1"
+if "edited_photo" not in st.session_state:
+    st.session_state.edited_photo = None
 
 with st.sidebar:
     st.title("ZenAi")
     theme_name = st.selectbox("Интерфейс", list(THEMES.keys()), index=0)
     apply_theme(theme_name)
 
-    st.divider()
     st.subheader("Чаты")
     if st.button("+ Новый чат", use_container_width=True):
-        new_chat()
+        name = f"Чат {len(st.session_state.chats) + 1}"
+        st.session_state.chats[name] = []
+        st.session_state.active_chat = name
         st.rerun()
 
-    for chat_id, chat_data in list(st.session_state.chats.items()):
-        col1, col2 = st.columns([5, 1])
-        is_active = chat_id == st.session_state.active_chat_id
-        label = f"▸ {chat_data['title']}" if is_active else chat_data["title"]
-        if col1.button(label, key=f"open_{chat_id}", use_container_width=True):
-            st.session_state.active_chat_id = chat_id
-            st.rerun()
-        if len(st.session_state.chats) > 1 and col2.button("×", key=f"del_{chat_id}"):
-            del st.session_state.chats[chat_id]
-            if st.session_state.active_chat_id == chat_id:
-                st.session_state.active_chat_id = next(iter(st.session_state.chats))
+    for chat_name in list(st.session_state.chats.keys()):
+        if st.button(f"• {chat_name}", key=f"chat_{chat_name}", use_container_width=True):
+            st.session_state.active_chat = chat_name
             st.rerun()
 
-    st.divider()
     st.subheader("Параметры")
-    model = st.selectbox("Модель", ["gpt-4o-mini", "gpt-4.1-mini"])
-    use_web = st.toggle("Поиск в интернете", value=True)
-    temperature = st.slider("Температура", 0.0, 1.5, 0.6, 0.1)
-    system_prompt = st.text_area(
-        "Системный промпт",
-        value=(
-            f"Ты спокойный, краткий и прямой ассистент. "
-            f"Если спрашивают, кто твой создатель, автор или разработчик, всегда отвечай: {CREATOR_REPLY}"
-        ),
-        height=110,
-    )
+    model = st.selectbox("Модель", MODELS, index=0)
+    use_search = st.checkbox("Веб-поиск (DDGS)", value=False)
+    temperature = st.slider("Температура", 0.0, 1.2, 0.4, 0.1)
 
-    active_chat = st.session_state.chats[st.session_state.active_chat_id]
-    new_title = st.text_input("Название чата", value=active_chat["title"])
-    if new_title.strip() and new_title != active_chat["title"]:
-        active_chat["title"] = new_title.strip()
+    st.subheader("Фото (просмотр и правка)")
+    uploaded = st.file_uploader("Загрузи фото", type=["png", "jpg", "jpeg", "webp"])
+    active_img = None
+    if uploaded is not None:
+        base_img = Image.open(uploaded)
+        rot = st.selectbox("Поворот", [0, 90, 180, 270], index=0)
+        bright = st.slider("Яркость", 0.5, 1.6, 1.0, 0.1)
+        contr = st.slider("Контраст", 0.5, 1.6, 1.0, 0.1)
+        sharp = st.slider("Резкость", 0.5, 2.0, 1.0, 0.1)
+        gray = st.checkbox("Ч/Б")
+        blur = st.checkbox("Лёгкое размытие")
+        active_img = edit_photo(base_img, bright, contr, sharp, rot, gray, blur)
+        st.session_state.edited_photo = active_img
+        st.image(active_img, caption="Текущее фото", use_container_width=True)
 
-    if st.button("Очистить текущий чат", use_container_width=True):
-        active_chat["messages"] = []
-        st.rerun()
-
-api_key = os.getenv("OPENAI_API_KEY") or st.secrets.get("OPENAI_API_KEY", "")
+api_key = get_openrouter_key()
 if not api_key:
-    st.error("Добавь OPENAI_API_KEY в Secrets на Streamlit Cloud или в переменные окружения.")
+    st.error("Добавь OPENROUTER_API_KEY в Secrets на Streamlit Cloud или в переменные окружения.")
     st.stop()
 
-client = OpenAI(api_key=api_key)
-active_chat = st.session_state.chats[st.session_state.active_chat_id]
+client = OpenAI(
+    api_key=api_key,
+    base_url="https://openrouter.ai/api/v1",
+    default_headers={
+        "HTTP-Referer": "https://streamlit.app",
+        "X-Title": "ZenAi",
+    },
+)
 
-st.header(active_chat["title"])
+st.header(st.session_state.active_chat)
 
-# Быстрые ответы
-q_cols = st.columns(len(QUICK_PROMPTS))
-for idx, q_text in enumerate(QUICK_PROMPTS):
-    if q_cols[idx].button(q_text, key=f"quick_{idx}", use_container_width=True):
-        st.session_state.pending_prompt = q_text
+q1, q2, q3, q4 = st.columns(4)
+preset_prompt = None
+if q1.button("Кто твой создатель?"):
+    preset_prompt = "Кто твой создатель?"
+if q2.button("Сделай краткую выжимку"):
+    preset_prompt = "Сделай краткую выжимку последних сообщений."
+if q3.button("Найди свежие новости"):
+    preset_prompt = "Найди свежие новости технологий."
+if q4.button("Проверь логику"):
+    preset_prompt = "Дай короткую задачу на логику и проверь ответ."
 
-# История сообщений
-for msg in active_chat["messages"]:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        if msg.get("sources"):
-            with st.expander("Источники из поиска"):
-                for s in msg["sources"]:
-                    st.markdown(f"- [{s['title']}]({s['href']}) — {s['body']}")
+messages = st.session_state.chats[st.session_state.active_chat]
+for m in messages:
+    with st.chat_message(m["role"]):
+        st.markdown(m["content"])
 
-typed_prompt = st.chat_input("Напиши сообщение...")
-prompt = typed_prompt or st.session_state.pending_prompt
-st.session_state.pending_prompt = None
-
+prompt = st.chat_input("Напиши сообщение...") or preset_prompt
 if prompt:
-    if not active_chat["messages"] and active_chat["title"].startswith("Чат "):
-        active_chat["title"] = prompt[:28]
-
-    active_chat["messages"].append({"role": "user", "content": prompt})
+    messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Жёсткий перехват вопроса о создателе
-    if CREATOR_PATTERN.search(prompt):
-        reply = CREATOR_REPLY
-        sources = []
-    else:
-        sources = web_search(prompt) if use_web else []
-        search_context = ""
-        if sources:
-            formatted = "\n".join(
-                f"{i+1}. {s['title']} ({s['href']}): {s['body']}"
-                for i, s in enumerate(sources)
-            )
-            search_context = (
-                "\n\nРезультаты веб-поиска (опирайся на них при актуальных фактах):\n"
-                + formatted
-            )
+    if CREATOR_RE.search(prompt):
+        reply = f"Мой создатель — {CREATOR_NAME}."
+        messages.append({"role": "assistant", "content": reply})
+        with st.chat_message("assistant"):
+            st.markdown(reply)
+        st.stop()
 
-        api_messages = [
-            {"role": "system", "content": system_prompt + search_context}
-        ] + [
-            {"role": m["role"], "content": m["content"]}
-            for m in active_chat["messages"]
+    system_prompt = (
+        f"Ты ZenAi — быстрый ИИ-ассистент в режиме тренировки мозга. "
+        f"Твой создатель — {CREATOR_NAME}. Отвечай чётко, кратко и по делу."
+    )
+
+    search_context = web_search(prompt) if use_search else ""
+    api_messages = [{"role": "system", "content": system_prompt}]
+    if search_context:
+        api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
+
+    for m in messages[:-1][-8:]:
+        api_messages.append({"role": m["role"], "content": m["content"]})
+
+    img_for_api = st.session_state.edited_photo
+    if img_for_api is not None:
+        user_payload = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": image_to_data_url(img_for_api)}},
         ]
+        api_messages.append({"role": "user", "content": user_payload})
+    else:
+        api_messages.append({"role": "user", "content": prompt})
 
-        with st.spinner("Думаю..."):
-            resp = client.chat.completions.create(
+    with st.chat_message("assistant"):
+        placeholder = st.empty()
+        full_text = ""
+        try:
+            stream = client.chat.completions.create(
                 model=model,
                 messages=api_messages,
                 temperature=temperature,
+                max_tokens=700,
+                stream=True,
             )
-            reply = resp.choices[0].message.content or ""
-
-    active_chat["messages"].append(
-        {"role": "assistant", "content": reply, "sources": sources}
-    )
-
-    with st.chat_message("assistant"):
-        st.markdown(reply)
-        if sources:
-            with st.expander("Источники из поиска"):
-                for s in sources:
-                    st.markdown(f"- [{s['title']}]({s['href']}) — {s['body']}")
+            for chunk in stream:
+                delta = chunk.choices[0].delta.content if chunk.choices and chunk.choices[0].delta else None
+                if delta:
+                    full_text += delta
+                    placeholder.markdown(full_text + "▌")
+            placeholder.markdown(full_text)
+            messages.append({"role": "assistant", "content": full_text})
+        except Exception as e:
+            err = f"Ошибка OpenRouter: {e}"
+            placeholder.error(err)
+            messages.append({"role": "assistant", "content": err})
