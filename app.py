@@ -21,6 +21,7 @@ CREATOR_RE = re.compile(
     re.IGNORECASE,
 )
 GEN_PREFIX_RE = re.compile(r"^/(?:img|draw|gen|edit)\s+", re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 
 THEMES = {
     "Светлый": {
@@ -117,6 +118,28 @@ def apply_theme(theme_name: str):
     )
 
 
+def split_thinking_and_answer(raw_text: str) -> tuple[str, str]:
+    thinks = [m.strip() for m in THINK_BLOCK_RE.findall(raw_text) if m.strip()]
+    clean = THINK_BLOCK_RE.sub("", raw_text).strip()
+    return "\n\n".join(thinks), clean
+
+
+def extract_delta_parts(delta) -> tuple[str, str]:
+    if not delta:
+        return "", ""
+    content = getattr(delta, "content", None) or ""
+    reasoning = (
+        getattr(delta, "reasoning", None)
+        or getattr(delta, "reasoning_content", None)
+        or ""
+    )
+    if not isinstance(content, str):
+        content = ""
+    if not isinstance(reasoning, str):
+        reasoning = ""
+    return reasoning, content
+
+
 def web_search(query: str, max_results: int = 4) -> str:
     if DDGS is None:
         return ""
@@ -182,8 +205,9 @@ def generate_pollinations(prompt: str, base_img: Image.Image | None) -> tuple[li
     encoded = urllib.parse.quote(prompt.strip())
     urls = [f"https://image.pollinations.ai/prompt/{encoded}?nologo=true"]
     if base_img is not None:
-        # Запасной запрос без жёсткой привязки к байтам, если img2img-эндпоинт недоступен
-        urls.append(f"https://image.pollinations.ai/prompt/{urllib.parse.quote('edit photo: ' + prompt.strip())}?nologo=true")
+        urls.append(
+            f"https://image.pollinations.ai/prompt/{urllib.parse.quote('edit photo: ' + prompt.strip())}?nologo=true"
+        )
 
     last_err = None
     for u in urls:
@@ -283,6 +307,17 @@ def build_messages(base_messages, prompt: str, img: Image.Image | None, include_
     return msgs
 
 
+def render_assistant_message(m: dict):
+    thinking = (m.get("thinking") or "").strip()
+    if thinking:
+        with st.expander("Размышления", expanded=False):
+            st.markdown(thinking)
+    if m.get("content"):
+        st.markdown(m["content"])
+    for img_bytes in m.get("images", []):
+        st.image(img_bytes, use_container_width=True)
+
+
 if "chats" not in st.session_state:
     st.session_state.chats = {"Чат 1": []}
 if "active_chat" not in st.session_state:
@@ -309,6 +344,12 @@ with st.sidebar:
 
     st.subheader("Параметры")
     model = st.selectbox("Модель (текст)", MODELS, index=0)
+    show_thinking = st.checkbox("Показывать размышления", value=True)
+    detail_level = st.select_slider(
+        "Глубина ответа",
+        options=["Коротко", "Средне", "Подробно (как ассистент)"],
+        value="Подробно (как ассистент)",
+    )
     img_backend = st.selectbox(
         "Генератор фото",
         ["Авто (OpenRouter -> Pollinations)", "Pollinations (бесплатно)", "OpenRouter"],
@@ -321,7 +362,7 @@ with st.sidebar:
         index=0,
     )
     use_search = st.checkbox("Веб-поиск (DDGS)", value=False)
-    temperature = st.slider("Температура", 0.0, 1.2, 0.4, 0.1)
+    temperature = st.slider("Температура", 0.0, 1.2, 0.5, 0.1)
 
     st.subheader("Фото (просмотр и правка)")
     uploaded = st.file_uploader("Загрузи фото", type=["png", "jpg", "jpeg", "webp"])
@@ -329,163 +370,4 @@ with st.sidebar:
         base_img = Image.open(uploaded)
         rot = st.selectbox("Поворот", [0, 90, 180, 270], index=0)
         bright = st.slider("Яркость", 0.5, 1.6, 1.0, 0.1)
-        contr = st.slider("Контраст", 0.5, 1.6, 1.0, 0.1)
-        sharp = st.slider("Резкость", 0.5, 2.0, 1.0, 0.1)
-        gray = st.checkbox("Ч/Б")
-        blur = st.checkbox("Лёгкое размытие")
-        active_img = edit_photo_pillow(base_img, bright, contr, sharp, rot, gray, blur)
-        st.session_state.edited_photo = active_img
-        st.image(active_img, caption="Текущее фото", use_container_width=True)
-    else:
-        st.session_state.edited_photo = None
-
-api_key = get_secret_or_env("OPENROUTER_API_KEY")
-if not api_key:
-    st.error("Добавь OPENROUTER_API_KEY в Secrets на Streamlit Cloud.")
-    st.stop()
-
-client = OpenAI(
-    api_key=api_key,
-    base_url="https://openrouter.ai/api/v1",
-    default_headers={"HTTP-Referer": "https://streamlit.app", "X-Title": "ZenAi"},
-)
-
-st.header(st.session_state.active_chat)
-
-q1, q2, q3, q4 = st.columns(4)
-preset_prompt = None
-if q1.button("Кто твой создатель?"):
-    preset_prompt = "Кто твой создатель?"
-if q2.button("Сделай краткую выжимку"):
-    preset_prompt = "Сделай краткую выжимку последних сообщений."
-if q3.button("Найди свежие новости"):
-    preset_prompt = "Найди свежие новости технологий."
-if q4.button("Проверь логику"):
-    preset_prompt = "Дай короткую задачу на логику и проверь ответ."
-
-messages = st.session_state.chats[st.session_state.active_chat]
-for m in messages:
-    with st.chat_message(m["role"]):
-        if m.get("content"):
-            st.markdown(m["content"])
-        for img_bytes in m.get("images", []):
-            st.image(img_bytes, use_container_width=True)
-
-prompt = st.chat_input("Напиши сообщение или /img описание...") or preset_prompt
-if prompt:
-    messages.append({"role": "user", "content": prompt, "images": []})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    if CREATOR_RE.search(prompt):
-        reply = f"Мой создатель — {CREATOR_NAME}."
-        messages.append({"role": "assistant", "content": reply, "images": []})
-        with st.chat_message("assistant"):
-            st.markdown(reply)
-        st.stop()
-
-    is_slash_img = bool(GEN_PREFIX_RE.match(prompt.strip()))
-    clean_img_prompt = GEN_PREFIX_RE.sub("", prompt.strip())
-
-    want_create_img = media_mode == "Создать фото" or (is_slash_img and st.session_state.edited_photo is None)
-    want_edit_img = media_mode == "Изменить текущее фото" or (is_slash_img and st.session_state.edited_photo is not None)
-
-    if want_create_img or want_edit_img:
-        src_img = st.session_state.edited_photo if want_edit_img else None
-        with st.chat_message("assistant"):
-            with st.spinner("Генерирую / меняю фото..."):
-                imgs, status_txt, used_src = generate_or_edit_image(
-                    client=client,
-                    prompt=clean_img_prompt or prompt,
-                    base_img=src_img,
-                    preferred_model=img_model,
-                    backend=img_backend,
-                )
-            img_bytes_list = []
-            for idx, im in enumerate(imgs):
-                buf = io.BytesIO()
-                im.save(buf, format="PNG")
-                data = buf.getvalue()
-                img_bytes_list.append(data)
-                st.session_state.edited_photo = im
-                st.image(data, caption=f"{used_src}", use_container_width=True)
-                st.download_button(
-                    f"Скачать PNG #{idx + 1}",
-                    data=data,
-                    file_name=f"zenai_{idx + 1}.png",
-                    mime="image/png",
-                    key=f"dl_{len(messages)}_{idx}",
-                )
-            reply_text = (f"Готово ({used_src})." + status_txt) if imgs else status_txt
-            if not imgs:
-                st.warning(reply_text)
-            elif status_txt.strip():
-                st.caption(status_txt.strip())
-        messages.append({"role": "assistant", "content": reply_text, "images": img_bytes_list})
-        st.stop()
-
-    system_prompt = (
-        f"Ты ZenAi — быстрый ИИ-ассистент в режиме тренировки мозга. "
-        f"Твой создатель — {CREATOR_NAME}. Отвечай чётко, кратко и по делу."
-    )
-
-    search_context = web_search(prompt) if use_search else ""
-    base_api_messages = [{"role": "system", "content": system_prompt}]
-    if search_context:
-        base_api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
-    for m in messages[:-1][-8:]:
-        base_api_messages.append({"role": m["role"], "content": m["content"]})
-
-    img_for_api = st.session_state.edited_photo
-    fallback_models = [model] + [m for m in MODELS if m != model]
-    full_text, last_err = "", None
-    vision_unsupported = False
-
-    with st.chat_message("assistant"):
-        placeholder = st.empty()
-        for m_name in fallback_models:
-            try_vision = img_for_api is not None and not vision_unsupported
-            api_messages = build_messages(base_api_messages, prompt, img_for_api, try_vision)
-            try:
-                stream = client.chat.completions.create(
-                    model=m_name,
-                    messages=api_messages,
-                    temperature=temperature,
-                    stream=True,
-                )
-                chunks = []
-                for chunk in stream:
-                    choice = chunk.choices[0] if chunk.choices else None
-                    delta = getattr(choice, "delta", None)
-                    content = getattr(delta, "content", None) if delta else None
-                    if isinstance(content, str) and content:
-                        chunks.append(content)
-                        placeholder.markdown("".join(chunks) + "▌")
-                full_text = "".join(chunks).strip()
-
-                if not full_text:
-                    resp = client.chat.completions.create(
-                        model=m_name,
-                        messages=api_messages,
-                        temperature=temperature,
-                        stream=False,
-                    )
-                    msg = resp.choices[0].message if resp.choices else None
-                    full_text = (getattr(msg, "content", None) or "").strip()
-
-                if full_text:
-                    if img_for_api is not None and not try_vision:
-                        full_text = "*(Фото не принято моделями, ответ по тексту.)*\n\n" + full_text
-                    placeholder.markdown(full_text)
-                    break
-            except Exception as e:
-                last_err = e
-                err_str = str(e).lower()
-                if img_for_api is not None and ("image" in err_str or "vision" in err_str or "400" in err_str or "404" in err_str):
-                    vision_unsupported = True
-
-        if not full_text:
-            full_text = f"Ошибка OpenRouter: {last_err}" if last_err else "Пустой ответ от моделей."
-            placeholder.warning(full_text)
-
-        messages.append({"role": "assistant", "content": full_text, "images": []})
+        contr = st.slider("Контраст", 0.5, 1.
