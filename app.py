@@ -59,7 +59,7 @@ MODELS = [
     "openrouter/free",
     "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-3-27b-it:free",
-    "qwen/qwen-2.5-vl-7b-instruct:free",
+    "mistralai/mistral-small-3.1-24b-instruct:free",
 ]
 
 
@@ -132,7 +132,7 @@ def web_search(query: str, max_results: int = 4) -> str:
 
 def image_to_data_url(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=85)
+    img.convert("RGB").save(buf, format="JPEG", quality=80)
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64}"
 
@@ -160,6 +160,24 @@ def edit_photo(
     if blur:
         out = out.filter(ImageFilter.GaussianBlur(radius=1.5))
     return out
+
+
+def build_messages(base_messages, prompt: str, img: Image.Image | None, include_image: bool):
+    msgs = list(base_messages)
+    if img is not None and include_image:
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_to_data_url(img)}},
+                ],
+            }
+        )
+    else:
+        note = "\n[Пользователь прикрепил фото, но текущая модель не поддерживает просмотр картинок.]" if img is not None else ""
+        msgs.append({"role": "user", "content": prompt + note})
+    return msgs
 
 
 if "chats" not in st.session_state:
@@ -204,6 +222,8 @@ with st.sidebar:
         active_img = edit_photo(base_img, bright, contr, sharp, rot, gray, blur)
         st.session_state.edited_photo = active_img
         st.image(active_img, caption="Текущее фото", use_container_width=True)
+    else:
+        st.session_state.edited_photo = None
 
 api_key = get_openrouter_key()
 if not api_key:
@@ -256,30 +276,24 @@ if prompt:
     )
 
     search_context = web_search(prompt) if use_search else ""
-    api_messages = [{"role": "system", "content": system_prompt}]
+    base_api_messages = [{"role": "system", "content": system_prompt}]
     if search_context:
-        api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
+        base_api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
 
     for m in messages[:-1][-8:]:
-        api_messages.append({"role": m["role"], "content": m["content"]})
+        base_api_messages.append({"role": m["role"], "content": m["content"]})
 
     img_for_api = st.session_state.edited_photo
-    if img_for_api is not None:
-        user_payload = [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": image_to_data_url(img_for_api)}},
-        ]
-        api_messages.append({"role": "user", "content": user_payload})
-    else:
-        api_messages.append({"role": "user", "content": prompt})
-
     fallback_models = [model] + [m for m in MODELS if m != model]
     full_text = ""
     last_err = None
+    vision_unsupported = False
 
     with st.chat_message("assistant"):
         placeholder = st.empty()
         for m_name in fallback_models:
+            try_vision = img_for_api is not None and not vision_unsupported
+            api_messages = build_messages(base_api_messages, prompt, img_for_api, try_vision)
             try:
                 stream = client.chat.completions.create(
                     model=m_name,
@@ -308,14 +322,41 @@ if prompt:
                     full_text = (getattr(msg, "content", None) or "").strip()
 
                 if full_text:
+                    if img_for_api is not None and not try_vision:
+                        full_text = (
+                            "*(Выбранные бесплатные модели сейчас не приняли фото, поэтому ответ только по тексту.)*\n\n"
+                            + full_text
+                        )
                     placeholder.markdown(full_text)
                     break
             except Exception as e:
                 last_err = e
+                err_str = str(e).lower()
+                if img_for_api is not None and ("image" in err_str or "vision" in err_str or "400" in err_str or "404" in err_str):
+                    vision_unsupported = True
+                    try:
+                        text_msgs = build_messages(base_api_messages, prompt, img_for_api, False)
+                        resp = client.chat.completions.create(
+                            model=m_name,
+                            messages=text_msgs,
+                            temperature=temperature,
+                            stream=False,
+                        )
+                        msg = resp.choices[0].message if resp.choices else None
+                        txt = (getattr(msg, "content", None) or "").strip()
+                        if txt:
+                            full_text = (
+                                "*(Бесплатные модели на OpenRouter сейчас не приняли картинку — ответил по тексту.)*\n\n"
+                                + txt
+                            )
+                            placeholder.markdown(full_text)
+                            break
+                    except Exception as e2:
+                        last_err = e2
 
         if not full_text:
             full_text = (
-                f"Модели OpenRouter вернули пустой ответ ({last_err}). "
+                f"Модели OpenRouter вернули ошибку ({last_err}). "
                 "Попробуй переключить модель в сайдбаре или повторить запрос."
                 if last_err
                 else "Модели OpenRouter вернули пустой ответ. Попробуй другую модель в сайдбаре."
