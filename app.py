@@ -1,12 +1,13 @@
-import os
-import io
-import re
 import base64
+import io
+import os
+import re
 import urllib.parse
 import urllib.request
-import streamlit as st
+
 from openai import OpenAI
 from PIL import Image, ImageEnhance, ImageFilter
+import streamlit as st
 
 try:
     from ddgs import DDGS
@@ -232,14 +233,14 @@ def generate_or_edit_image(
     errors = []
 
     if backend in ("Авто (OpenRouter -> Pollinations)", "OpenRouter"):
-        user_content = (
-            [
+        if base_img is not None:
+            user_content = [
                 {"type": "text", "text": f"Отредактируй это изображение по запросу: {prompt}"},
                 {"type": "image_url", "image_url": {"url": image_to_data_url(base_img)}},
             ]
-            if base_img is not None
-            else prompt
-        )
+        else:
+            user_content = prompt
+
         for m_name in [preferred_model] + [m for m in IMAGE_MODELS if m != preferred_model]:
             try:
                 resp = client.chat.completions.create(
@@ -292,8 +293,78 @@ def edit_photo_pillow(
 def build_messages(base_messages, prompt: str, img: Image.Image | None, include_image: bool):
     msgs = list(base_messages)
     if img is not None and include_image:
-        msgs.append(
-            {
-                "role": "user",
-                "content": [
-                    {"type
+        content_parts = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": image_to_data_url(img)}},
+        ]
+        msgs.append({"role": "user", "content": content_parts})
+    else:
+        note = "\n[Прикреплено фото, но текущая модель не принимает картинки.]" if img is not None else ""
+        msgs.append({"role": "user", "content": prompt + note})
+    return msgs
+
+
+def render_assistant_message(m: dict):
+    thinking = (m.get("thinking") or "").strip()
+    if thinking:
+        with st.expander("Размышления", expanded=False):
+            st.markdown(thinking)
+    if m.get("content"):
+        st.markdown(m["content"])
+    for img_bytes in m.get("images", []):
+        st.image(img_bytes, use_container_width=True)
+
+
+if "chats" not in st.session_state:
+    st.session_state.chats = {"Чат 1": []}
+if "active_chat" not in st.session_state:
+    st.session_state.active_chat = "Чат 1"
+if "edited_photo" not in st.session_state:
+    st.session_state.edited_photo = None
+
+with st.sidebar:
+    st.title("ZenAi")
+    theme_name = st.selectbox("Интерфейс", list(THEMES.keys()), index=0)
+    apply_theme(theme_name)
+
+    st.subheader("Чаты")
+    if st.button("+ Новый чат", use_container_width=True):
+        name = f"Чат {len(st.session_state.chats) + 1}"
+        st.session_state.chats[name] = []
+        st.session_state.active_chat = name
+        st.rerun()
+
+    for chat_name in list(st.session_state.chats.keys()):
+        if st.button(f"• {chat_name}", key=f"chat_{chat_name}", use_container_width=True):
+            st.session_state.active_chat = chat_name
+            st.rerun()
+
+    st.subheader("Параметры")
+    model = st.selectbox("Модель (текст)", MODELS, index=0)
+    show_thinking = st.checkbox("Показывать размышления", value=True)
+    detail_level = st.select_slider(
+        "Глубина ответа",
+        options=["Коротко", "Средне", "Подробно (как ассистент)"],
+        value="Подробно (как ассистент)",
+    )
+    img_backend = st.selectbox(
+        "Генератор фото",
+        ["Авто (OpenRouter -> Pollinations)", "Pollinations (бесплатно)", "OpenRouter"],
+        index=0,
+    )
+    img_model = st.selectbox("Модель фото (OpenRouter)", IMAGE_MODELS, index=0)
+    media_mode = st.radio(
+        "Режим запроса",
+        ["Авто (чат / /img)", "Создать фото", "Изменить текущее фото"],
+        index=0,
+    )
+    use_search = st.checkbox("Веб-поиск (DDGS)", value=False)
+    temperature = st.slider("Температура", 0.0, 1.2, 0.5, 0.1)
+
+    st.subheader("Фото (просмотр и правка)")
+    uploaded = st.file_uploader("Загрузи фото", type=["png", "jpg", "jpeg", "webp"])
+    if uploaded is not None:
+        base_img = Image.open(uploaded)
+        rot = st.selectbox("Поворот", [0, 90, 180, 270], index=0)
+        bright = st.slider("Яркость", 0.5, 1.6, 1.0, 0.1)
+        contr =
