@@ -367,4 +367,7 @@ with st.sidebar:
         base_img = Image.open(uploaded)
         rot = st.selectbox("Поворот", [0, 90, 180, 270], index=0)
         bright = st.slider("Яркость", 0.5, 1.6, 1.0, 0.1)
-        contr =
+        contr = st.slider("Контраст", 0.5, 1.6, 1.0, 0.1)
+        sharp = st.slider("Резкость", 0.5, 2.0, 1.0, 0.1)
+        gray = st.checkbox("Ч/Б")
+        blur = st.checkbox("Лёгкое размытие")
