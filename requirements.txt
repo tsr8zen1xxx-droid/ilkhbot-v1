@@ -1,3 +1,4 @@
-streamlit
-openai
-ddgs
+streamlit>=1.35.0
+openai>=1.40.0
+pillow>=10.0.0
+ddgs>=6.0.0
