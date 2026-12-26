@@ -22,7 +22,19 @@ CREATOR_RE = re.compile(
     re.IGNORECASE,
 )
 GEN_PREFIX_RE = re.compile(r"^/(?:img|draw|gen|edit)\s+", re.IGNORECASE)
-THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thinking|thought|reasoning)>.*?</(?:think|thinking|thought|reasoning)>",
+    re.DOTALL | re.IGNORECASE,
+)
+OPEN_THINK_RE = re.compile(
+    r"<(?:think|thinking|thought|reasoning)>.*$",
+    re.DOTALL | re.IGNORECASE,
+)
+WEB_TRIGGERS_RE = re.compile(
+    r"\b(новости|свеж\w*|актуальн\w*|сегодня|вчера|2025|2026|курс|цена|сколько стоит|"
+    r"кто такой|что такое|найди|загугли|поищи|в интернете|релиз|вышел|обновлен\w*|версия)\b",
+    re.IGNORECASE,
+)
 
 THEMES = {
     "Светлый": {
@@ -119,39 +131,40 @@ def apply_theme(theme_name: str) -> None:
     )
 
 
-def split_thinking_and_answer(raw_text: str) -> tuple[str, str]:
-    thinks = [m.strip() for m in THINK_BLOCK_RE.findall(raw_text) if m.strip()]
-    clean = THINK_BLOCK_RE.sub("", raw_text).strip()
-    return "\n\n".join(thinks), clean
+def strip_thinking(raw_text: str) -> str:
+    clean = THINK_BLOCK_RE.sub("", raw_text)
+    clean = OPEN_THINK_RE.sub("", clean)
+    clean = re.sub(r"</?(?:think|thinking|thought|reasoning)>", "", clean, flags=re.IGNORECASE)
+    return clean.strip()
 
 
-def extract_delta_parts(delta) -> tuple[str, str]:
-    if not delta:
-        return "", ""
-    content = getattr(delta, "content", None) or ""
-    reasoning = (
-        getattr(delta, "reasoning", None)
-        or getattr(delta, "reasoning_content", None)
-        or ""
-    )
-    if not isinstance(content, str):
-        content = ""
-    if not isinstance(reasoning, str):
-        reasoning = ""
-    return reasoning, content
+def should_search_web(prompt: str, mode: str) -> bool:
+    if mode == "Всегда искать":
+        return True
+    if mode == "Выключен":
+        return False
+    return bool(WEB_TRIGGERS_RE.search(prompt))
 
 
-def web_search(query: str, max_results: int = 4) -> str:
+def web_search(query: str, max_results: int = 6) -> tuple[str, list[dict]]:
     if DDGS is None:
-        return ""
+        return "", []
+    clean_q = re.sub(r"\b(загугли|поищи|найди|в интернете)\b", "", query, flags=re.IGNORECASE).strip()
+    clean_q = clean_q or query
+    sources = []
+    lines = []
     try:
-        items = []
         with DDGS() as ddgs:
-            for r in ddgs.text(query, max_results=max_results):
-                items.append(f"- {r.get('title','')}: {r.get('body','')} ({r.get('href','')})")
-        return "\n".join(items)
+            for r in ddgs.text(clean_q, max_results=max_results):
+                title = (r.get("title") or "").strip()
+                body = (r.get("body") or "").strip()
+                href = (r.get("href") or "").strip()
+                if title or body:
+                    sources.append({"title": title or href, "href": href})
+                    lines.append(f"- {title}: {body} | URL: {href}")
+        return "\n".join(lines), sources
     except Exception:
-        return ""
+        return "", []
 
 
 def image_to_data_url(img: Image.Image) -> str:
@@ -304,13 +317,19 @@ def build_messages(base_messages, prompt: str, img: Image.Image | None, include_
     return msgs
 
 
-def render_assistant_message(m: dict) -> None:
-    thinking = (m.get("thinking") or "").strip()
-    if thinking:
-        with st.expander("Размышления", expanded=False):
-            st.markdown(thinking)
+def render_message(m: dict) -> None:
     if m.get("content"):
         st.markdown(m["content"])
+    sources = m.get("sources") or []
+    if sources:
+        with st.expander("Источники из интернета", expanded=False):
+            for s in sources:
+                title = s.get("title") or "Источник"
+                href = s.get("href") or ""
+                if href:
+                    st.markdown(f"- [{title}]({href})")
+                else:
+                    st.markdown(f"- {title}")
     for img_bytes in m.get("images", []):
         st.image(img_bytes, use_container_width=True)
 
@@ -341,11 +360,15 @@ with st.sidebar:
 
     st.subheader("Параметры")
     model = st.selectbox("Модель (текст)", MODELS, index=0)
-    show_thinking = st.checkbox("Показывать размышления", value=True)
     detail_level = st.select_slider(
         "Глубина ответа",
         options=["Коротко", "Средне", "Подробно (как ассистент)"],
         value="Подробно (как ассистент)",
+    )
+    search_mode = st.selectbox(
+        "Поиск в интернете",
+        ["Авто (по запросу)", "Всегда искать", "Выключен"],
+        index=0,
     )
     img_backend = st.selectbox(
         "Генератор фото",
@@ -358,7 +381,6 @@ with st.sidebar:
         ["Авто (чат / /img)", "Создать фото", "Изменить текущее фото"],
         index=0,
     )
-    use_search = st.checkbox("Веб-поиск (DDGS)", value=False)
     temperature = st.slider("Температура", 0.0, 1.2, 0.5, 0.1)
 
     st.subheader("Фото (просмотр и правка)")
@@ -404,17 +426,17 @@ if q4.button("Проверь логику"):
 messages = st.session_state.chats[st.session_state.active_chat]
 for m in messages:
     with st.chat_message(m["role"]):
-        render_assistant_message(m)
+        render_message(m)
 
 prompt = st.chat_input("Напиши сообщение или /img описание...") or preset_prompt
 if prompt:
-    messages.append({"role": "user", "content": prompt, "images": [], "thinking": ""})
+    messages.append({"role": "user", "content": prompt, "images": [], "sources": []})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     if CREATOR_RE.search(prompt):
         reply = f"Мой создатель — {CREATOR_NAME}."
-        messages.append({"role": "assistant", "content": reply, "images": [], "thinking": ""})
+        messages.append({"role": "assistant", "content": reply, "images": [], "sources": []})
         with st.chat_message("assistant"):
             st.markdown(reply)
         st.stop()
@@ -456,7 +478,7 @@ if prompt:
                 st.warning(reply_text)
             elif status_txt.strip():
                 st.caption(status_txt.strip())
-        messages.append({"role": "assistant", "content": reply_text, "images": img_bytes_list, "thinking": ""})
+        messages.append({"role": "assistant", "content": reply_text, "images": img_bytes_list, "sources": []})
         st.stop()
 
     depth_rule = {
@@ -469,33 +491,35 @@ if prompt:
         ),
     }[detail_level]
 
-    thinking_rule = (
-        "Перед финальным ответом вложи краткий ход рассуждений в теги <think>...</think> "
-        "(что понял из вопроса, какие варианты сравнил, на чём остановился), затем напиши сам ответ."
-        if show_thinking
-        else "Не выводи теги <think>, пиши сразу финальный ответ."
-    )
-
     system_prompt = (
         f"Ты ZenAi — умный и дружелюбный ИИ-ассистент. Твой создатель — {CREATOR_NAME}. "
-        f"{depth_rule} {thinking_rule}"
+        f"{depth_rule} "
+        "Никогда не выводи внутренние рассуждения, черновики и теги <think> или <thinking>. "
+        "Сразу пиши чистый финальный ответ. Если даны результаты поиска — опирайся на них."
     )
 
-    search_context = web_search(prompt) if use_search else ""
+    search_context, sources = "", []
+    if should_search_web(prompt, search_mode):
+        with st.spinner("Ищу в интернете..."):
+            search_context, sources = web_search(prompt, max_results=6)
+
     base_api_messages = [{"role": "system", "content": system_prompt}]
     if search_context:
-        base_api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
+        base_api_messages.append(
+            {
+                "role": "system",
+                "content": f"Свежие результаты веб-поиска (используй как опору для фактов):\n{search_context}",
+            }
+        )
     for m in messages[:-1][-8:]:
         base_api_messages.append({"role": m["role"], "content": m["content"]})
 
     img_for_api = st.session_state.edited_photo
     fallback_models = [model] + [m for m in MODELS if m != model]
-    full_text, full_thinking, last_err = "", "", None
+    full_text, last_err = "", None
     vision_unsupported = False
 
     with st.chat_message("assistant"):
-        think_box = st.expander("Размышления", expanded=show_thinking) if show_thinking else None
-        think_placeholder = think_box.empty() if think_box else None
         answer_placeholder = st.empty()
 
         for m_name in fallback_models:
@@ -509,27 +533,18 @@ if prompt:
                     max_tokens=2200,
                     stream=True,
                 )
-                reasoning_chunks, content_chunks = [], []
+                content_chunks = []
                 for chunk in stream:
                     choice = chunk.choices[0] if chunk.choices else None
                     delta = getattr(choice, "delta", None)
-                    r_part, c_part = extract_delta_parts(delta)
-                    if r_part:
-                        reasoning_chunks.append(r_part)
-                    if c_part:
+                    c_part = getattr(delta, "content", None) if delta else None
+                    if isinstance(c_part, str) and c_part:
                         content_chunks.append(c_part)
+                        preview = strip_thinking("".join(content_chunks))
+                        if preview:
+                            answer_placeholder.markdown(preview + "▌")
 
-                    raw_combined = "".join(content_chunks)
-                    parsed_think, parsed_ans = split_thinking_and_answer(raw_combined)
-                    merged_think = ("\n\n".join(reasoning_chunks) + "\n\n" + parsed_think).strip()
-                    if think_placeholder and merged_think:
-                        think_placeholder.markdown(merged_think + "▌")
-                    if parsed_ans:
-                        answer_placeholder.markdown(parsed_ans + "▌")
-
-                raw_final = "".join(content_chunks).strip()
-                parsed_think, full_text = split_thinking_and_answer(raw_final)
-                full_thinking = ("\n\n".join(reasoning_chunks) + "\n\n" + parsed_think).strip()
+                full_text = strip_thinking("".join(content_chunks))
 
                 if not full_text:
                     resp = client.chat.completions.create(
@@ -540,21 +555,11 @@ if prompt:
                         stream=False,
                     )
                     msg = resp.choices[0].message if resp.choices else None
-                    raw_final = (getattr(msg, "content", None) or "").strip()
-                    parsed_think, full_text = split_thinking_and_answer(raw_final)
-                    r_msg = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
-                    full_thinking = (str(r_msg).strip() + "\n\n" + parsed_think).strip()
+                    full_text = strip_thinking(getattr(msg, "content", None) or "")
 
                 if full_text:
                     if img_for_api is not None and not try_vision:
                         full_text = "*(Фото не принято моделями, ответ по тексту.)*\n\n" + full_text
-                    if show_thinking and not full_thinking:
-                        full_thinking = (
-                            f"Модель `{m_name}` не прислала скрытый chain-of-thought, "
-                            f"поэтому разбор сведён к задаче: «{prompt[:120]}» с учётом выбранной глубины ({detail_level})."
-                        )
-                    if think_placeholder and full_thinking:
-                        think_placeholder.markdown(full_thinking)
                     answer_placeholder.markdown(full_text)
                     break
             except Exception as e:
@@ -569,11 +574,21 @@ if prompt:
             full_text = f"Ошибка OpenRouter: {last_err}" if last_err else "Пустой ответ от моделей."
             answer_placeholder.warning(full_text)
 
+        if sources:
+            with st.expander("Источники из интернета", expanded=False):
+                for s in sources:
+                    title = s.get("title") or "Источник"
+                    href = s.get("href") or ""
+                    if href:
+                        st.markdown(f"- [{title}]({href})")
+                    else:
+                        st.markdown(f"- {title}")
+
         messages.append(
             {
                 "role": "assistant",
                 "content": full_text,
                 "images": [],
-                "thinking": full_thinking if show_thinking else "",
+                "sources": sources,
             }
         )
