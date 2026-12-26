@@ -2,6 +2,8 @@ import os
 import io
 import re
 import base64
+import urllib.parse
+import urllib.request
 import streamlit as st
 from openai import OpenAI
 from PIL import Image, ImageEnhance, ImageFilter
@@ -27,8 +29,6 @@ THEMES = {
         "card": "#e5e7eb",
         "border": "#cbd5e1",
         "text": "#1f2937",
-        "user_bg": "#dbeafe",
-        "assistant_bg": "#e5e7eb",
         "input_bg": "#ffffff",
         "accent": "#2563eb",
     },
@@ -38,8 +38,6 @@ THEMES = {
         "card": "#312e81",
         "border": "#6366f1",
         "text": "#ffffff",
-        "user_bg": "#3730a3",
-        "assistant_bg": "#1e1b4b",
         "input_bg": "#1e293b",
         "accent": "#818cf8",
     },
@@ -49,8 +47,6 @@ THEMES = {
         "card": "#fecdd3",
         "border": "#fda4af",
         "text": "#9d174d",
-        "user_bg": "#fbcfe8",
-        "assistant_bg": "#ffe4e6",
         "input_bg": "#ffffff",
         "accent": "#db2777",
     },
@@ -70,10 +66,10 @@ IMAGE_MODELS = [
 ]
 
 
-def get_openrouter_key() -> str:
-    if "OPENROUTER_API_KEY" in st.secrets:
-        return str(st.secrets["OPENROUTER_API_KEY"]).strip()
-    return os.getenv("OPENROUTER_API_KEY", "").strip()
+def get_secret_or_env(name: str) -> str:
+    if name in st.secrets:
+        return str(st.secrets[name]).strip()
+    return os.getenv(name, "").strip()
 
 
 def apply_theme(theme_name: str):
@@ -93,7 +89,7 @@ def apply_theme(theme_name: str):
             color: {t["text"]};
         }}
         [data-testid="stChatMessage"] {{
-            background-color: {t["assistant_bg"]} !important;
+            background-color: {t["card"]} !important;
             border: 1px solid {t["border"]} !important;
             border-radius: 12px !important;
         }}
@@ -128,10 +124,7 @@ def web_search(query: str, max_results: int = 4) -> str:
         items = []
         with DDGS() as ddgs:
             for r in ddgs.text(query, max_results=max_results):
-                title = r.get("title", "")
-                body = r.get("body", "")
-                href = r.get("href", "")
-                items.append(f"- {title}: {body} ({href})")
+                items.append(f"- {r.get('title','')}: {r.get('body','')} ({r.get('href','')})")
         return "\n".join(items)
     except Exception:
         return ""
@@ -139,9 +132,8 @@ def web_search(query: str, max_results: int = 4) -> str:
 
 def image_to_data_url(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=85)
-    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-    return f"data:image/jpeg;base64,{b64}"
+    img.convert("RGB").save(buf, format="JPEG", quality=82)
+    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('utf-8')}"
 
 
 def data_url_to_image(url: str) -> Image.Image | None:
@@ -149,15 +141,13 @@ def data_url_to_image(url: str) -> Image.Image | None:
         return None
     try:
         _, b64_data = url.split(",", 1)
-        raw = base64.b64decode(b64_data)
-        return Image.open(io.BytesIO(raw)).convert("RGB")
+        return Image.open(io.BytesIO(base64.b64decode(b64_data))).convert("RGB")
     except Exception:
         return None
 
 
 def extract_images_from_response(resp) -> tuple[str, list[Image.Image]]:
-    texts = []
-    images = []
+    texts, images = [], []
     choices = getattr(resp, "choices", None) or []
     if not choices:
         return "", images
@@ -174,13 +164,11 @@ def extract_images_from_response(resp) -> tuple[str, list[Image.Image]]:
                 if part.get("type") == "text" and part.get("text"):
                     texts.append(part["text"])
                 elif part.get("type") == "image_url":
-                    u = (part.get("image_url") or {}).get("url", "")
-                    im = data_url_to_image(u)
+                    im = data_url_to_image((part.get("image_url") or {}).get("url", ""))
                     if im is not None:
                         images.append(im)
 
-    extra_imgs = getattr(msg, "images", None) or []
-    for item in extra_imgs:
+    for item in getattr(msg, "images", None) or []:
         if isinstance(item, dict):
             u = (item.get("image_url") or {}).get("url") or item.get("url") or ""
             im = data_url_to_image(u)
@@ -190,40 +178,69 @@ def extract_images_from_response(resp) -> tuple[str, list[Image.Image]]:
     return "\n".join(texts).strip(), images
 
 
-def generate_or_edit_image_openrouter(
+def generate_pollinations(prompt: str, base_img: Image.Image | None) -> tuple[list[Image.Image], str | None]:
+    encoded = urllib.parse.quote(prompt.strip())
+    urls = [f"https://image.pollinations.ai/prompt/{encoded}?nologo=true"]
+    if base_img is not None:
+        # Запасной запрос без жёсткой привязки к байтам, если img2img-эндпоинт недоступен
+        urls.append(f"https://image.pollinations.ai/prompt/{urllib.parse.quote('edit photo: ' + prompt.strip())}?nologo=true")
+
+    last_err = None
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": "ZenAi/1.0"})
+            with urllib.request.urlopen(req, timeout=35) as r:
+                raw = r.read()
+            im = Image.open(io.BytesIO(raw)).convert("RGB")
+            return [im], None
+        except Exception as e:
+            last_err = e
+    return [], last_err
+
+
+def generate_or_edit_image(
     client: OpenAI,
     prompt: str,
     base_img: Image.Image | None,
     preferred_model: str,
-) -> tuple[list[Image.Image], str, str | None]:
-    candidate_models = [preferred_model] + [m for m in IMAGE_MODELS if m != preferred_model]
-    last_err = None
+    backend: str,
+) -> tuple[list[Image.Image], str, str]:
+    errors = []
 
-    if base_img is not None:
-        user_content = [
-            {"type": "text", "text": f"Отредактируй это изображение по запросу: {prompt}"},
-            {"type": "image_url", "image_url": {"url": image_to_data_url(base_img)}},
-        ]
-    else:
-        user_content = prompt
+    if backend in ("Авто (OpenRouter -> Pollinations)", "OpenRouter"):
+        user_content = (
+            [
+                {"type": "text", "text": f"Отредактируй это изображение по запросу: {prompt}"},
+                {"type": "image_url", "image_url": {"url": image_to_data_url(base_img)}},
+            ]
+            if base_img is not None
+            else prompt
+        )
+        for m_name in [preferred_model] + [m for m in IMAGE_MODELS if m != preferred_model]:
+            try:
+                resp = client.chat.completions.create(
+                    model=m_name,
+                    messages=[{"role": "user", "content": user_content}],
+                    extra_body={"modalities": ["image", "text"]},
+                )
+                txt, imgs = extract_images_from_response(resp)
+                if imgs:
+                    return imgs, txt, f"OpenRouter ({m_name})"
+            except Exception as e:
+                errors.append(f"OpenRouter/{m_name}: {e}")
 
-    for m_name in candidate_models:
-        try:
-            resp = client.chat.completions.create(
-                model=m_name,
-                messages=[{"role": "user", "content": user_content}],
-                extra_body={"modalities": ["image", "text"]},
-            )
-            txt, imgs = extract_images_from_response(resp)
-            if imgs:
-                return imgs, txt, m_name
-        except Exception as e:
-            last_err = e
+    if backend in ("Авто (OpenRouter -> Pollinations)", "Pollinations (бесплатно)"):
+        imgs, err = generate_pollinations(prompt, base_img)
+        if imgs:
+            note = " (создано по описанию без передачи исходника)" if base_img is not None else ""
+            return imgs, note, "Pollinations"
+        if err:
+            errors.append(f"Pollinations: {err}")
 
-    return [], f"Не удалось создать/изменить фото через OpenRouter ({last_err}).", None
+    return [], "Не удалось создать/изменить фото: " + " | ".join(errors[-2:]), "none"
 
 
-def edit_photo(
+def edit_photo_pillow(
     img: Image.Image,
     brightness: float,
     contrast: float,
@@ -261,7 +278,7 @@ def build_messages(base_messages, prompt: str, img: Image.Image | None, include_
             }
         )
     else:
-        note = "\n[Пользователь прикрепил фото, но текущая модель не поддерживает просмотр картинок.]" if img is not None else ""
+        note = "\n[Прикреплено фото, но текущая модель не принимает картинки.]" if img is not None else ""
         msgs.append({"role": "user", "content": prompt + note})
     return msgs
 
@@ -292,7 +309,12 @@ with st.sidebar:
 
     st.subheader("Параметры")
     model = st.selectbox("Модель (текст)", MODELS, index=0)
-    img_model = st.selectbox("Модель (создание/правка фото)", IMAGE_MODELS, index=0)
+    img_backend = st.selectbox(
+        "Генератор фото",
+        ["Авто (OpenRouter -> Pollinations)", "Pollinations (бесплатно)", "OpenRouter"],
+        index=0,
+    )
+    img_model = st.selectbox("Модель фото (OpenRouter)", IMAGE_MODELS, index=0)
     media_mode = st.radio(
         "Режим запроса",
         ["Авто (чат / /img)", "Создать фото", "Изменить текущее фото"],
@@ -311,22 +333,21 @@ with st.sidebar:
         sharp = st.slider("Резкость", 0.5, 2.0, 1.0, 0.1)
         gray = st.checkbox("Ч/Б")
         blur = st.checkbox("Лёгкое размытие")
-        active_img = edit_photo(base_img, bright, contr, sharp, rot, gray, blur)
+        active_img = edit_photo_pillow(base_img, bright, contr, sharp, rot, gray, blur)
         st.session_state.edited_photo = active_img
         st.image(active_img, caption="Текущее фото", use_container_width=True)
+    else:
+        st.session_state.edited_photo = None
 
-api_key = get_openrouter_key()
+api_key = get_secret_or_env("OPENROUTER_API_KEY")
 if not api_key:
-    st.error("Добавь OPENROUTER_API_KEY в Secrets на Streamlit Cloud или в переменные окружения.")
+    st.error("Добавь OPENROUTER_API_KEY в Secrets на Streamlit Cloud.")
     st.stop()
 
 client = OpenAI(
     api_key=api_key,
     base_url="https://openrouter.ai/api/v1",
-    default_headers={
-        "HTTP-Referer": "https://streamlit.app",
-        "X-Title": "ZenAi",
-    },
+    default_headers={"HTTP-Referer": "https://streamlit.app", "X-Title": "ZenAi"},
 )
 
 st.header(st.session_state.active_chat)
@@ -373,11 +394,12 @@ if prompt:
         src_img = st.session_state.edited_photo if want_edit_img else None
         with st.chat_message("assistant"):
             with st.spinner("Генерирую / меняю фото..."):
-                imgs, status_txt, used_model = generate_or_edit_image_openrouter(
+                imgs, status_txt, used_src = generate_or_edit_image(
                     client=client,
                     prompt=clean_img_prompt or prompt,
                     base_img=src_img,
                     preferred_model=img_model,
+                    backend=img_backend,
                 )
             img_bytes_list = []
             for idx, im in enumerate(imgs):
@@ -386,7 +408,7 @@ if prompt:
                 data = buf.getvalue()
                 img_bytes_list.append(data)
                 st.session_state.edited_photo = im
-                st.image(data, caption=f"Результат ({used_model})", use_container_width=True)
+                st.image(data, caption=f"{used_src}", use_container_width=True)
                 st.download_button(
                     f"Скачать PNG #{idx + 1}",
                     data=data,
@@ -394,11 +416,11 @@ if prompt:
                     mime="image/png",
                     key=f"dl_{len(messages)}_{idx}",
                 )
-            reply_text = status_txt or (f"Готово ({used_model})." if imgs else "Картинка не получена.")
+            reply_text = (f"Готово ({used_src})." + status_txt) if imgs else status_txt
             if not imgs:
                 st.warning(reply_text)
-            elif status_txt:
-                st.markdown(status_txt)
+            elif status_txt.strip():
+                st.caption(status_txt.strip())
         messages.append({"role": "assistant", "content": reply_text, "images": img_bytes_list})
         st.stop()
 
@@ -411,14 +433,12 @@ if prompt:
     base_api_messages = [{"role": "system", "content": system_prompt}]
     if search_context:
         base_api_messages.append({"role": "system", "content": f"Результаты поиска:\n{search_context}"})
-
     for m in messages[:-1][-8:]:
         base_api_messages.append({"role": m["role"], "content": m["content"]})
 
     img_for_api = st.session_state.edited_photo
     fallback_models = [model] + [m for m in MODELS if m != model]
-    full_text = ""
-    last_err = None
+    full_text, last_err = "", None
     vision_unsupported = False
 
     with st.chat_message("assistant"):
@@ -455,10 +475,7 @@ if prompt:
 
                 if full_text:
                     if img_for_api is not None and not try_vision:
-                        full_text = (
-                            "*(Выбранные бесплатные модели сейчас не приняли фото, поэтому ответ только по тексту.)*\n\n"
-                            + full_text
-                        )
+                        full_text = "*(Фото не принято моделями, ответ по тексту.)*\n\n" + full_text
                     placeholder.markdown(full_text)
                     break
             except Exception as e:
@@ -466,33 +483,9 @@ if prompt:
                 err_str = str(e).lower()
                 if img_for_api is not None and ("image" in err_str or "vision" in err_str or "400" in err_str or "404" in err_str):
                     vision_unsupported = True
-                    try:
-                        text_msgs = build_messages(base_api_messages, prompt, img_for_api, False)
-                        resp = client.chat.completions.create(
-                            model=m_name,
-                            messages=text_msgs,
-                            temperature=temperature,
-                            stream=False,
-                        )
-                        msg = resp.choices[0].message if resp.choices else None
-                        txt = (getattr(msg, "content", None) or "").strip()
-                        if txt:
-                            full_text = (
-                                "*(Бесплатные модели на OpenRouter сейчас не приняли картинку — ответил по тексту.)*\n\n"
-                                + txt
-                            )
-                            placeholder.markdown(full_text)
-                            break
-                    except Exception as e2:
-                        last_err = e2
 
         if not full_text:
-            full_text = (
-                f"Модели OpenRouter вернули ошибку ({last_err}). "
-                "Попробуй переключить модель в сайдбаре или повторить запрос."
-                if last_err
-                else "Модели OpenRouter вернули пустой ответ. Попробуй другую модель в сайдбаре."
-            )
+            full_text = f"Ошибка OpenRouter: {last_err}" if last_err else "Пустой ответ от моделей."
             placeholder.warning(full_text)
 
         messages.append({"role": "assistant", "content": full_text, "images": []})
