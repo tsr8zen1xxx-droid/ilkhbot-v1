@@ -26,22 +26,20 @@ THEMES = {
         "card": "#e5e7eb",
         "border": "#cbd5e1",
         "text": "#1f2937",
-        "muted": "#4b5563",
         "user_bg": "#dbeafe",
         "assistant_bg": "#e5e7eb",
         "input_bg": "#ffffff",
         "accent": "#2563eb",
     },
     "Космос": {
-        "bg": "#0b132b",
-        "sidebar": "#1d2d6b",
-        "card": "#3b2f8c",
+        "bg": "#0f172a",
+        "sidebar": "#1e1b4b",
+        "card": "#312e81",
         "border": "#6366f1",
         "text": "#ffffff",
-        "muted": "#e0e7ff",
-        "user_bg": "#4338ca",
-        "assistant_bg": "#312e81",
-        "input_bg": "#1e1b4b",
+        "user_bg": "#3730a3",
+        "assistant_bg": "#1e1b4b",
+        "input_bg": "#1e293b",
         "accent": "#818cf8",
     },
     "Красный": {
@@ -50,7 +48,6 @@ THEMES = {
         "card": "#fecdd3",
         "border": "#fda4af",
         "text": "#9d174d",
-        "muted": "#be185d",
         "user_bg": "#fbcfe8",
         "assistant_bg": "#ffe4e6",
         "input_bg": "#ffffff",
@@ -140,7 +137,15 @@ def image_to_data_url(img: Image.Image) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
-def edit_photo(img: Image.Image, brightness: float, contrast: float, sharpness: float, rotate_deg: int, grayscale: bool, blur: bool) -> Image.Image:
+def edit_photo(
+    img: Image.Image,
+    brightness: float,
+    contrast: float,
+    sharpness: float,
+    rotate_deg: int,
+    grayscale: bool,
+    blur: bool,
+) -> Image.Image:
     out = img.convert("RGB")
     if rotate_deg:
         out = out.rotate(-rotate_deg, expand=True)
@@ -157,7 +162,6 @@ def edit_photo(img: Image.Image, brightness: float, contrast: float, sharpness: 
     return out
 
 
-# Инициализация состояния
 if "chats" not in st.session_state:
     st.session_state.chats = {"Чат 1": []}
 if "active_chat" not in st.session_state:
@@ -189,7 +193,6 @@ with st.sidebar:
 
     st.subheader("Фото (просмотр и правка)")
     uploaded = st.file_uploader("Загрузи фото", type=["png", "jpg", "jpeg", "webp"])
-    active_img = None
     if uploaded is not None:
         base_img = Image.open(uploaded)
         rot = st.selectbox("Поворот", [0, 90, 180, 270], index=0)
@@ -270,25 +273,53 @@ if prompt:
     else:
         api_messages.append({"role": "user", "content": prompt})
 
+    fallback_models = [model] + [m for m in MODELS if m != model]
+    full_text = ""
+    last_err = None
+
     with st.chat_message("assistant"):
         placeholder = st.empty()
-        full_text = ""
-        try:
-            stream = client.chat.completions.create(
-                model=model,
-                messages=api_messages,
-                temperature=temperature,
-                max_tokens=700,
-                stream=True,
+        for m_name in fallback_models:
+            try:
+                stream = client.chat.completions.create(
+                    model=m_name,
+                    messages=api_messages,
+                    temperature=temperature,
+                    stream=True,
+                )
+                chunks = []
+                for chunk in stream:
+                    choice = chunk.choices[0] if chunk.choices else None
+                    delta = getattr(choice, "delta", None)
+                    content = getattr(delta, "content", None) if delta else None
+                    if isinstance(content, str) and content:
+                        chunks.append(content)
+                        placeholder.markdown("".join(chunks) + "▌")
+                full_text = "".join(chunks).strip()
+
+                if not full_text:
+                    resp = client.chat.completions.create(
+                        model=m_name,
+                        messages=api_messages,
+                        temperature=temperature,
+                        stream=False,
+                    )
+                    msg = resp.choices[0].message if resp.choices else None
+                    full_text = (getattr(msg, "content", None) or "").strip()
+
+                if full_text:
+                    placeholder.markdown(full_text)
+                    break
+            except Exception as e:
+                last_err = e
+
+        if not full_text:
+            full_text = (
+                f"Модели OpenRouter вернули пустой ответ ({last_err}). "
+                "Попробуй переключить модель в сайдбаре или повторить запрос."
+                if last_err
+                else "Модели OpenRouter вернули пустой ответ. Попробуй другую модель в сайдбаре."
             )
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content if chunk.choices and chunk.choices[0].delta else None
-                if delta:
-                    full_text += delta
-                    placeholder.markdown(full_text + "▌")
-            placeholder.markdown(full_text)
-            messages.append({"role": "assistant", "content": full_text})
-        except Exception as e:
-            err = f"Ошибка OpenRouter: {e}"
-            placeholder.error(err)
-            messages.append({"role": "assistant", "content": err})
+            placeholder.warning(full_text)
+
+        messages.append({"role": "assistant", "content": full_text})
