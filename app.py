@@ -18,6 +18,7 @@ CREATOR_RE = re.compile(
     r"(кто\s+(твой|ваш)\s+(создатель|автор|разработчик)|кто\s+тебя\s+(создал|сделал|написал))",
     re.IGNORECASE,
 )
+GEN_PREFIX_RE = re.compile(r"^/(?:img|draw|gen|edit)\s+", re.IGNORECASE)
 
 THEMES = {
     "Светлый": {
@@ -60,6 +61,12 @@ MODELS = [
     "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-3-27b-it:free",
     "mistralai/mistral-small-3.1-24b-instruct:free",
+]
+
+IMAGE_MODELS = [
+    "openrouter/free",
+    "google/gemini-2.5-flash-image",
+    "black-forest-labs/flux.2-klein-4b",
 ]
 
 
@@ -132,9 +139,88 @@ def web_search(query: str, max_results: int = 4) -> str:
 
 def image_to_data_url(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=80)
+    img.convert("RGB").save(buf, format="JPEG", quality=85)
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64}"
+
+
+def data_url_to_image(url: str) -> Image.Image | None:
+    if not url or not url.startswith("data:image/"):
+        return None
+    try:
+        _, b64_data = url.split(",", 1)
+        raw = base64.b64decode(b64_data)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    except Exception:
+        return None
+
+
+def extract_images_from_response(resp) -> tuple[str, list[Image.Image]]:
+    texts = []
+    images = []
+    choices = getattr(resp, "choices", None) or []
+    if not choices:
+        return "", images
+    msg = getattr(choices[0], "message", None)
+    if not msg:
+        return "", images
+
+    content = getattr(msg, "content", None)
+    if isinstance(content, str) and content.strip():
+        texts.append(content.strip())
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") == "text" and part.get("text"):
+                    texts.append(part["text"])
+                elif part.get("type") == "image_url":
+                    u = (part.get("image_url") or {}).get("url", "")
+                    im = data_url_to_image(u)
+                    if im is not None:
+                        images.append(im)
+
+    extra_imgs = getattr(msg, "images", None) or []
+    for item in extra_imgs:
+        if isinstance(item, dict):
+            u = (item.get("image_url") or {}).get("url") or item.get("url") or ""
+            im = data_url_to_image(u)
+            if im is not None:
+                images.append(im)
+
+    return "\n".join(texts).strip(), images
+
+
+def generate_or_edit_image_openrouter(
+    client: OpenAI,
+    prompt: str,
+    base_img: Image.Image | None,
+    preferred_model: str,
+) -> tuple[list[Image.Image], str, str | None]:
+    candidate_models = [preferred_model] + [m for m in IMAGE_MODELS if m != preferred_model]
+    last_err = None
+
+    if base_img is not None:
+        user_content = [
+            {"type": "text", "text": f"Отредактируй это изображение по запросу: {prompt}"},
+            {"type": "image_url", "image_url": {"url": image_to_data_url(base_img)}},
+        ]
+    else:
+        user_content = prompt
+
+    for m_name in candidate_models:
+        try:
+            resp = client.chat.completions.create(
+                model=m_name,
+                messages=[{"role": "user", "content": user_content}],
+                extra_body={"modalities": ["image", "text"]},
+            )
+            txt, imgs = extract_images_from_response(resp)
+            if imgs:
+                return imgs, txt, m_name
+        except Exception as e:
+            last_err = e
+
+    return [], f"Не удалось создать/изменить фото через OpenRouter ({last_err}).", None
 
 
 def edit_photo(
@@ -205,7 +291,13 @@ with st.sidebar:
             st.rerun()
 
     st.subheader("Параметры")
-    model = st.selectbox("Модель", MODELS, index=0)
+    model = st.selectbox("Модель (текст)", MODELS, index=0)
+    img_model = st.selectbox("Модель (создание/правка фото)", IMAGE_MODELS, index=0)
+    media_mode = st.radio(
+        "Режим запроса",
+        ["Авто (чат / /img)", "Создать фото", "Изменить текущее фото"],
+        index=0,
+    )
     use_search = st.checkbox("Веб-поиск (DDGS)", value=False)
     temperature = st.slider("Температура", 0.0, 1.2, 0.4, 0.1)
 
@@ -222,8 +314,6 @@ with st.sidebar:
         active_img = edit_photo(base_img, bright, contr, sharp, rot, gray, blur)
         st.session_state.edited_photo = active_img
         st.image(active_img, caption="Текущее фото", use_container_width=True)
-    else:
-        st.session_state.edited_photo = None
 
 api_key = get_openrouter_key()
 if not api_key:
@@ -255,19 +345,61 @@ if q4.button("Проверь логику"):
 messages = st.session_state.chats[st.session_state.active_chat]
 for m in messages:
     with st.chat_message(m["role"]):
-        st.markdown(m["content"])
+        if m.get("content"):
+            st.markdown(m["content"])
+        for img_bytes in m.get("images", []):
+            st.image(img_bytes, use_container_width=True)
 
-prompt = st.chat_input("Напиши сообщение...") or preset_prompt
+prompt = st.chat_input("Напиши сообщение или /img описание...") or preset_prompt
 if prompt:
-    messages.append({"role": "user", "content": prompt})
+    messages.append({"role": "user", "content": prompt, "images": []})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     if CREATOR_RE.search(prompt):
         reply = f"Мой создатель — {CREATOR_NAME}."
-        messages.append({"role": "assistant", "content": reply})
+        messages.append({"role": "assistant", "content": reply, "images": []})
         with st.chat_message("assistant"):
             st.markdown(reply)
+        st.stop()
+
+    is_slash_img = bool(GEN_PREFIX_RE.match(prompt.strip()))
+    clean_img_prompt = GEN_PREFIX_RE.sub("", prompt.strip())
+
+    want_create_img = media_mode == "Создать фото" or (is_slash_img and st.session_state.edited_photo is None)
+    want_edit_img = media_mode == "Изменить текущее фото" or (is_slash_img and st.session_state.edited_photo is not None)
+
+    if want_create_img or want_edit_img:
+        src_img = st.session_state.edited_photo if want_edit_img else None
+        with st.chat_message("assistant"):
+            with st.spinner("Генерирую / меняю фото..."):
+                imgs, status_txt, used_model = generate_or_edit_image_openrouter(
+                    client=client,
+                    prompt=clean_img_prompt or prompt,
+                    base_img=src_img,
+                    preferred_model=img_model,
+                )
+            img_bytes_list = []
+            for idx, im in enumerate(imgs):
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                data = buf.getvalue()
+                img_bytes_list.append(data)
+                st.session_state.edited_photo = im
+                st.image(data, caption=f"Результат ({used_model})", use_container_width=True)
+                st.download_button(
+                    f"Скачать PNG #{idx + 1}",
+                    data=data,
+                    file_name=f"zenai_{idx + 1}.png",
+                    mime="image/png",
+                    key=f"dl_{len(messages)}_{idx}",
+                )
+            reply_text = status_txt or (f"Готово ({used_model})." if imgs else "Картинка не получена.")
+            if not imgs:
+                st.warning(reply_text)
+            elif status_txt:
+                st.markdown(status_txt)
+        messages.append({"role": "assistant", "content": reply_text, "images": img_bytes_list})
         st.stop()
 
     system_prompt = (
@@ -363,4 +495,4 @@ if prompt:
             )
             placeholder.warning(full_text)
 
-        messages.append({"role": "assistant", "content": full_text})
+        messages.append({"role": "assistant", "content": full_text, "images": []})
